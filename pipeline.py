@@ -8,6 +8,7 @@ from prompts import (
     PLATING_MANIFESTO,
     STYLE_GUIDES,
     build_condition_a_prime_prompt,
+    build_shared_prefix,
 )
 
 
@@ -51,6 +52,9 @@ def _cap_prompt_to_clip_limit(prompt: str, max_tokens: int = 74) -> str:
     trimmed_ids = token_ids[:max_tokens]
     return tokenizer.decode(trimmed_ids, skip_special_tokens=True).strip()
 
+def count_clip_tokens(prompt: str) -> int:
+    tokenizer = get_sdxl_turbo().tokenizer
+    return len(tokenizer.encode(prompt, add_special_tokens=False))
 
 def generate_llm_plan(
     user_dish_input: str, style: str, plate_type: str, grounding: str = "manifesto"
@@ -64,7 +68,7 @@ def generate_llm_plan(
         "Convert the user's dish description into a JSON object with exactly 4 keys:\n"
         '1. "parsed_ingredients": concise comma-separated list of ONLY the user\'s actual ingredients.\n'
         '2. "spatial_features": list of 3 short spatial claims (e.g., ["protein off-center left", "vertical stack", "40% empty rim"]).\n'
-        '3. "layout_phrase": an ULTRA-CONCISE 25-35 word food photography description specifying exact spatial positions on the plate, negative space, and lighting. Do NOT repeat the ingredient list or add unmentioned garnishes.\n'
+                '3. "layout_phrase": an ULTRA-CONCISE 15-20 word description of exact spatial positions on the plate and negative space only. Do NOT mention lighting, do NOT repeat the ingredient list, and do NOT add unmentioned garnishes.\n'
         '4. "plating_steps": 3 concise numbered assembly steps for a home cook.\n'
         "Return ONLY valid JSON."
     )
@@ -83,12 +87,13 @@ def generate_llm_plan(
         parsed_ing = str(plan.get("parsed_ingredients", user_dish_input)).strip()
         layout_phrase = str(plan.get("layout_phrase", "")).strip()
         raw_prompt = (
-            f"Food photography of strictly ONLY {parsed_ing}, no extra garnishes. "
-            f"Served on {plate_type}. {layout_phrase}"
+            f"{build_shared_prefix(user_dish_input, plate_type)} "
+            f"{layout_phrase} {style_desc}."
         )
+        plan["raw_prompt_tokens"] = count_clip_tokens(raw_prompt)
+        plan["was_truncated"] = plan["raw_prompt_tokens"] > 74
         plan["image_prompt"] = _cap_prompt_to_clip_limit(raw_prompt, max_tokens=74)
         return plan
-    except Exception:
         fallback_prompt = _cap_prompt_to_clip_limit(
             build_condition_a_prime_prompt(user_dish_input, style, plate_type),
             max_tokens=74,
@@ -126,7 +131,7 @@ def run_condition_c_critic(
 
     candidates = []
     for i in range(n_candidates):
-        cand_seed = base_seed + (i * 100)
+        cand_seed = base_seed + 1000 + (i * 100)
         img = render_image(image_prompt, seed=cand_seed)
         score_data = score_plating_image(parsed_ingredients, img)
         candidates.append({"seed": cand_seed, "image": img, "scores": score_data})
