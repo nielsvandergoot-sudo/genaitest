@@ -2,14 +2,23 @@ import itertools
 import json
 import os
 import random
+import hashlib
 from evaluator import score_plating_image
 from models import IMAGE_MODEL_ID, VLM_LLM_MODEL_ID
-from pipeline import generate_llm_plan, render_image, run_condition_c_critic
+from pipeline import count_clip_tokens, generate_llm_plan, render_image, run_condition_c_critic, 
 from prompts import (
     BENCHMARK_DISHES,
     build_condition_a_prime_prompt,
     build_condition_a_prompt,
 )
+
+DEFAULT_SEEDS = [42, 108]
+
+KEEP_PAIRS = {
+    frozenset(("A_prime_matched", "B_llm_plan")),   # does planning help?
+    frozenset(("B_llm_plan", "C_plan_critic")),     # does the critic help?
+    frozenset(("A_naive", "A_prime_matched")),      # does specificity help?
+}
 
 DATASET_DIR = "dataset"
 IMAGES_DIR = os.path.join(DATASET_DIR, "images")
@@ -59,7 +68,10 @@ def run_batch(
                 "B_llm_plan": plan["image_prompt"],
                 "C_plan_critic": plan["image_prompt"],
             }
-
+            
+            if grounding != "manifesto":
+                conditions = {k: v for k, v in conditions.items()
+                              if k in ("B_llm_plan", "C_plan_critic")}
             for cond_name, prompt_str in conditions.items():
                 key = f"{d_id}_{grounding}_{cond_name}_{seed}"
                 if key in completed:
@@ -81,7 +93,12 @@ def run_batch(
                     img.save(img_path)
                     vlm_score = score_plating_image(parsed_ing, img)
                     extra = {}
-
+                if cond_name in ("B_llm_plan", "C_plan_critic"):
+                    n_tok = plan.get("raw_prompt_tokens", count_clip_tokens(prompt_str))
+                    is_fallback = plan.get("spatial_features") == ["parse_fallback"]
+                else:
+                    n_tok = count_clip_tokens(prompt_str)
+                    is_fallback = False
                 record = {
                     "dish_id": d_id,
                     "dish_text": text,
@@ -92,6 +109,9 @@ def run_batch(
                     "condition": cond_name,
                     "seed": seed,
                     "prompt_used": prompt_str,
+                    "prompt_tokens": n_tok,
+                    "was_truncated": n_tok > 74,
+                    "plan_fallback": is_fallback,
                     "planned_spatial_features": (
                         plan.get("spatial_features", [])
                         if cond_name in ("B_llm_plan", "C_plan_critic")
@@ -111,7 +131,10 @@ def run_batch(
                 completed.add(key)
 
     build_pairwise_tasks()
-
+    
+def _file_hash(filename: str) -> str:
+    with open(os.path.join(IMAGES_DIR, filename), "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
 
 def build_pairwise_tasks():
     """Creates randomized, blinded (Left vs. Right) image pairs per dish & seed for human evaluation."""
@@ -128,6 +151,12 @@ def build_pairwise_tasks():
     tasks = []
     for (d_id, grounding, seed), items in sorted(grouped.items()):
         for left, right in itertools.combinations(items, 2):
+            if frozenset((left["condition"], right["condition"])) not in KEEP_PAIRS:
+                continue
+            if left.get("plan_fallback") or right.get("plan_fallback"):
+                continue
+            if _file_hash(left["image_path"]) == _file_hash(right["image_path"]):
+                continue
             if rng.random() < 0.5:
                 left, right = right, left
             tasks.append(
